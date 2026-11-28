@@ -71,6 +71,36 @@
     </table>
   </section>
 
+  <section class="card" id="dispense-card" hidden>
+    <h2>分装预留（库管）</h2>
+    <div id="dispense-barrels"></div>
+    <form id="reserve-form" class="grid-form">
+      <label>合格签<input name="seal_token" required></label>
+      <label>预留克数（整数）<input name="grams" type="number" min="1" step="1" required></label>
+      <button type="submit">预留份额</button>
+    </form>
+    <div id="reserve-result"></div>
+  </section>
+
+  <section class="card" id="station-card" hidden>
+    <h2>分装台 <span id="station-state" class="muted"></span></h2>
+    <div id="share-info"></div>
+    <form id="slip-form" class="grid-form">
+      <label>工单号<input name="work_order" maxlength="64" required></label>
+      <label>实际克数<input name="grams" type="number" min="1" step="1" required></label>
+      <button type="submit">开单</button>
+    </form>
+    <table id="slips-table">
+      <thead><tr><th>#</th><th>工单号</th><th>克数</th><th>状态</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <p>
+      <button id="close-btn">关台停开（只传汇总）</button>
+      <button id="unbind-btn" class="ghost">解绑本台份额</button>
+    </p>
+    <div id="close-info"></div>
+  </section>
+
   <script src="/static/app.js"></script>
 </body>
 </html>

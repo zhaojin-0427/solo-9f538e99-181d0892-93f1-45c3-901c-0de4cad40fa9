@@ -28,3 +28,6 @@ table.kv th { width: 110px; }
 .muted { color: #8a8578; font-weight: normal; font-size: 0.85rem; }
 .warn { color: #9a5b00; background: #fff4e0; padding: 8px 10px; border-radius: 6px; }
 .seal { color: #1d6b2a; font-weight: bold; }
+h3 { font-size: 0.98rem; margin: 12px 0 6px; }
+button.ghost { background: #8a8578; margin-left: 8px; }
+button.ghost:hover { background: #6f6a5e; }

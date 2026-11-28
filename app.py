@@ -1,8 +1,14 @@
 """试釉调配台：Flask + SQLite。
 
-流程：建桶 -> 录入釉粉袋 -> 计算方案（整袋、配比正好、总重不超限、增重最少）
+调配流程：建桶 -> 录入釉粉袋 -> 计算方案（整袋、配比正好、总重不超限、增重最少）
 -> 逐袋领料 -> 实称上报（重报只算一次）-> 全部报完且实际配比达标 -> 发合格签封桶。
 实称有偏差时重新计算方案（补配）。状态全部落库，重启后可继续（含补报）。
+
+分装流程（封桶后）：库管凭合格签给分装台预留整数克数（份额）-> 分装台凭工单号
+和实际克数开单（可离线，份额存浏览器本地、各标签页共用，合计不能超领）
+-> 回连后关台停开（只传汇总，请求体 ≤ 1 KiB，退回未用克数立即可供别台预留，
+重复关台只退一次）-> 关台前开的原单可逐张乱序补账（每单只传正文和凭据，
+请求体 ≤ 8 KiB；工单号或克数改过即拒收；重传只入账一次；重启后仍可补账）。
 """
 
 import os
@@ -16,6 +22,12 @@ from solver import find_min_weight_subset
 
 MAX_BAGS = 28
 MAX_BAG_WEIGHT = 10_000  # 10 千克，单位：克
+
+# 分装约束
+MAX_WORK_ORDER_LEN = 64      # 工单号最多 64 个字符
+MAX_SLIPS_PER_SHARE = 2048   # 每份额度最多开 2048 张单
+CLOSE_BODY_LIMIT = 1024      # 关台请求体不超过 1 KiB（只传汇总）
+SLIP_BODY_LIMIT = 8192       # 单据请求体不超过 8 KiB（只传该单正文和凭据）
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS barrels (
@@ -60,6 +72,28 @@ CREATE TABLE IF NOT EXISTS plan_items (
     actual_total     INTEGER,                   -- 实称总重（克）
     actual_colorant  INTEGER,                   -- 实称色料重（克）
     reported_at      TEXT
+);
+CREATE TABLE IF NOT EXISTS shares (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    barrel_id       INTEGER NOT NULL REFERENCES barrels(id),
+    token           TEXT NOT NULL UNIQUE,       -- 份额凭据（库管预留时签发）
+    grams           INTEGER NOT NULL,           -- 预留克数（整数）
+    status          TEXT NOT NULL DEFAULT 'OPEN', -- OPEN/CLOSED
+    slip_count      INTEGER,                    -- 关台汇总：开单张数
+    issued_grams    INTEGER,                    -- 关台汇总：实发总克数
+    returned_grams  INTEGER,                    -- 关台退回克数（立即可供别台预留）
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    closed_at       TEXT
+);
+CREATE TABLE IF NOT EXISTS slips (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    share_id        INTEGER NOT NULL REFERENCES shares(id),
+    ref             TEXT NOT NULL,              -- 单据凭据（客户端生成，幂等键）
+    seq             INTEGER NOT NULL,           -- 客户端序号（从 1 起）
+    work_order      TEXT NOT NULL,              -- 工单号（≤64 字符）
+    grams           INTEGER NOT NULL,           -- 实际克数（整数）
+    posted_at       TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (share_id, ref)
 );
 """
 
@@ -165,11 +199,75 @@ def create_app(test_config=None):
             raise ApiError(400, f"{key} 不能大于 {hi}")
         return v
 
+    # ---------- 分装查询助手 ----------
+
+    def limited_json(max_bytes, label):
+        """读取 JSON 并强制请求体上限（按实际字节数，而非声明的 Content-Length）。"""
+        body = request.get_data(cache=True)
+        if len(body) > max_bytes:
+            raise ApiError(413, f"{label}请求体 {len(body)} 字节，超过 {max_bytes} 字节上限")
+        return request.get_json(silent=True) or {}
+
+    def share_by_token(db, token):
+        share = db.execute("SELECT * FROM shares WHERE token = ?", (token,)).fetchone()
+        if share is None:
+            raise ApiError(404, "份额凭据不存在")
+        return share
+
+    def posted_stats(db, share_id):
+        """已入账（补账成功）的单据张数与克数合计。"""
+        row = db.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(grams), 0) AS s FROM slips WHERE share_id = ?",
+            (share_id,),
+        ).fetchone()
+        return row["n"], row["s"]
+
+    def barrel_dispense(db, barrel):
+        """某桶的分装账目：可预留克数、关台后待补克数、各份额明细。"""
+        shares = db.execute(
+            "SELECT * FROM shares WHERE barrel_id = ? ORDER BY id", (barrel["id"],)
+        ).fetchall()
+        reserved_open = 0    # 未关台份额的预留克数
+        issued_closed = 0    # 已关台份额的实发克数（釉料已离桶）
+        pending_post = 0     # 关台后待补克数 = 实发 − 已入账
+        share_json = []
+        for s in shares:
+            n, posted = posted_stats(db, s["id"])
+            pending = 0
+            if s["status"] == "OPEN":
+                reserved_open += s["grams"]
+            else:
+                issued_closed += s["issued_grams"]
+                pending = s["issued_grams"] - posted
+                pending_post += pending
+            share_json.append({
+                "id": s["id"], "token": s["token"], "grams": s["grams"],
+                "status": s["status"], "slip_count": s["slip_count"],
+                "issued_grams": s["issued_grams"], "returned_grams": s["returned_grams"],
+                "posted_count": n, "posted_grams": posted, "pending_grams": pending,
+                "created_at": s["created_at"], "closed_at": s["closed_at"],
+            })
+        available = barrel["total_weight"] - reserved_open - issued_closed
+        return {
+            "barrel_id": barrel["id"], "seal_token": barrel["seal_token"],
+            "total_weight": barrel["total_weight"],
+            "reserved_open": reserved_open, "issued": issued_closed,
+            "available": available, "pending_post": pending_post,
+            "shares": share_json,
+        }
+
     # ---------- 页面 ----------
 
     @app.get("/")
     def index():
         return render_template("index.html")
+
+    @app.get("/sw.js")
+    def service_worker():
+        # Service Worker 须从根路径下发才能控制整站（离线开单依赖它缓存页面）
+        resp = app.send_static_file("sw.js")
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
 
     # ---------- 状态 ----------
 
@@ -178,7 +276,7 @@ def create_app(test_config=None):
         db = get_db()
         barrel = current_barrel(db)
         if barrel is None:
-            return jsonify(ok=True, barrel=None)
+            return jsonify(ok=True, barrel=None, dispense=[])
 
         bags = [dict(r) for r in db.execute(
             "SELECT id, code, total_weight, colorant_weight, state FROM bags WHERE barrel_id = ? ORDER BY code",
@@ -217,6 +315,9 @@ def create_app(test_config=None):
             (barrel["id"],),
         )]
         ratio_ok = 100 * barrel["colorant_weight"] == barrel["target_percent"] * barrel["total_weight"]
+        dispense = [barrel_dispense(db, b) for b in db.execute(
+            "SELECT * FROM barrels WHERE status = 'SEALED' ORDER BY id"
+        )]
         return jsonify(ok=True, barrel={
             "id": barrel["id"],
             "total_weight": barrel["total_weight"],
@@ -231,7 +332,7 @@ def create_app(test_config=None):
             if barrel["total_weight"] else None,
         }, bags=bags, bag_count=len(bags),
             bag_weight_sum=sum(b["total_weight"] for b in bags),
-            plan=plan_json, pending=pend_json, reported_log=log)
+            plan=plan_json, pending=pend_json, reported_log=log, dispense=dispense)
 
     # ---------- 建桶 ----------
 
@@ -479,6 +580,106 @@ def create_app(test_config=None):
                 (token, barrel["id"]),
             )
         return jsonify(ok=True, seal_token=token)
+
+    # ---------- 分装：预留份额（库管凭合格签） ----------
+
+    @app.post("/api/reserve")
+    def api_reserve():
+        data = request.get_json(silent=True) or {}
+        seal = str(data.get("seal_token", "")).strip()
+        grams = parse_int(data, "grams", 1)
+        db = get_db()
+        with tx(db):
+            barrel = db.execute(
+                "SELECT * FROM barrels WHERE seal_token = ?", (seal,)
+            ).fetchone()
+            if barrel is None:
+                raise ApiError(404, "合格签不存在")
+            if barrel["status"] != "SEALED":
+                raise ApiError(409, "桶未封存，不能预留")
+            available = barrel_dispense(db, barrel)["available"]
+            if grams > available:
+                raise ApiError(409, f"可预留不足：桶内未发且未预留仅剩 {available} 克")
+            token = f"FS-{barrel['id']:04d}-{secrets.token_hex(4).upper()}"
+            cur = db.execute(
+                "INSERT INTO shares (barrel_id, token, grams) VALUES (?, ?, ?)",
+                (barrel["id"], token, grams),
+            )
+        return jsonify(ok=True, share_id=cur.lastrowid, share_token=token,
+                       barrel_id=barrel["id"], grams=grams)
+
+    # ---------- 分装：关台停开（只传汇总，≤1 KiB，重复关台只退一次） ----------
+
+    @app.post("/api/dispense/close")
+    def api_close_share():
+        data = limited_json(CLOSE_BODY_LIMIT, "关台")
+        token = str(data.get("share_token", "")).strip()
+        slip_count = parse_int(data, "slip_count", 0, MAX_SLIPS_PER_SHARE)
+        total = parse_int(data, "total_grams", 0)
+        db = get_db()
+        with tx(db):
+            share = share_by_token(db, token)
+            if share["status"] == "CLOSED":
+                if share["slip_count"] == slip_count and share["issued_grams"] == total:
+                    return jsonify(ok=True, duplicate=True,
+                                   returned_grams=share["returned_grams"],
+                                   message="重复关台已忽略，未用克数只退一次")
+                raise ApiError(409, "该份额已关台，汇总与首次关台不一致，拒收")
+            if total > share["grams"]:
+                raise ApiError(409, f"汇总实发 {total} 克超过预留 {share['grams']} 克，拒收")
+            posted_n, posted_g = posted_stats(db, share["id"])
+            if slip_count < posted_n or total < posted_g:
+                raise ApiError(409, "汇总小于已入账单据，拒收")
+            returned = share["grams"] - total
+            db.execute(
+                "UPDATE shares SET status = 'CLOSED', slip_count = ?, issued_grams = ?, "
+                "returned_grams = ?, closed_at = datetime('now') WHERE id = ?",
+                (slip_count, total, returned, share["id"]),
+            )
+        return jsonify(ok=True, duplicate=False, returned_grams=returned)
+
+    # ---------- 分装：逐张补账（只传该单正文和凭据，≤8 KiB，重传只入账一次） ----------
+
+    @app.post("/api/dispense/slip")
+    def api_post_slip():
+        data = limited_json(SLIP_BODY_LIMIT, "单据")
+        token = str(data.get("share_token", "")).strip()
+        ref = str(data.get("ref", "")).strip()
+        if not ref or len(ref) > 64:
+            raise ApiError(400, "单据凭据必填且不超过 64 字符")
+        work_order = str(data.get("work_order", "")).strip()
+        if not work_order or len(work_order) > MAX_WORK_ORDER_LEN:
+            raise ApiError(400, f"工单号必填且不超过 {MAX_WORK_ORDER_LEN} 个字符")
+        grams = parse_int(data, "grams", 1)
+        seq = parse_int(data, "seq", 1, MAX_SLIPS_PER_SHARE)
+        db = get_db()
+        with tx(db):
+            share = share_by_token(db, token)
+            existing = db.execute(
+                "SELECT * FROM slips WHERE share_id = ? AND ref = ?", (share["id"], ref)
+            ).fetchone()
+            if existing is not None:
+                if (existing["work_order"] == work_order and existing["grams"] == grams
+                        and existing["seq"] == seq):
+                    return jsonify(ok=True, duplicate=True, message="重传已忽略，只入账一次")
+                raise ApiError(409, "该凭据已入账，工单号或克数被改动，拒收")
+            posted_n, posted_g = posted_stats(db, share["id"])
+            if share["status"] == "CLOSED":
+                if seq > share["slip_count"] or posted_n >= share["slip_count"]:
+                    raise ApiError(409, "已关台停开，该单超出关台汇总单数，拒收")
+                if posted_g + grams > share["issued_grams"]:
+                    raise ApiError(409, "该单超出关台汇总实发克数，拒收")
+            else:
+                if posted_n >= MAX_SLIPS_PER_SHARE:
+                    raise ApiError(409, f"每份额度最多开 {MAX_SLIPS_PER_SHARE} 张单")
+                if posted_g + grams > share["grams"]:
+                    raise ApiError(409, "合计超领：入账后将超过预留克数，拒收")
+            db.execute(
+                "INSERT INTO slips (share_id, ref, seq, work_order, grams) VALUES (?, ?, ?, ?, ?)",
+                (share["id"], ref, seq, work_order, grams),
+            )
+        return jsonify(ok=True, duplicate=False, posted_count=posted_n + 1,
+                       posted_grams=posted_g + grams)
 
     return app
 
